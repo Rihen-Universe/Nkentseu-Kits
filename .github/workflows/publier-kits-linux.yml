@@ -1,0 +1,107 @@
+# AUTEUR : TEUGUIA TADJUIDJE Rodolf Séderis — Rihen
+# =============================================================================
+# publier-kits-linux.yml : publier ICI les kits Linux x86_64 déjà fabriqués et éprouvés par build-kits-linux.yml du
+# dépôt Rihen-Universe/Nkentseu (25/12/2026) : R3D et NKXR, une archive chacun (clang, libstdc++ du système).
+#
+# Pourquoi depuis GitHub : la même raison que publier-kits.yml et publier-kits-mac.yml (la connexion du poste coupe
+# les gros fichiers). Rien n'est reconstruit : les archives publiées sont, à l'octet, celles que les essais ont
+# prouvées ; outils/publier_linux.py recalcule leurs empreintes et les compare à celles de la fabrication.
+#
+# Le run n'est pas « success » en entier : le job ubuntu-22.04 est rouge pour les rendus 3D OpenGL sous llvmpipe
+# (Mesa 23.2, LLVM 15), une limite écrite dans le LISEZMOI. Ce flux exige donc, job par job : la fabrication
+# verte, l'apprenant ubuntu-24.04 vert, et pour ubuntu-22.04, publier_linux.py lit son resume-essais.md : ses rouges
+# doivent tous être dans la liste fermée de cette limite, et le rendu logiciel conseillé doit être vert.
+#
+# ESSAI (vrai par défaut) : des BROUILLONS essai-<étiquette>. Publier : essai=false, après l'accord de Rodolf.
+#   gh workflow run publier-kits-linux.yml -R Rihen-Universe/Nkentseu-Kits -f run=<numéro> -f version=<x.y.z> -f essai=true
+# Une étiquette qui existe déjà n'est jamais remplacée (r3d-v1.2.0 est celle de macOS).
+# =============================================================================
+name: Publier les kits Linux
+
+on:
+  workflow_dispatch:
+    inputs:
+      run:
+        description: "Numéro du run de build-kits-linux.yml (Rihen-Universe/Nkentseu)"
+        type: string
+        required: true
+      version:
+        description: "Version des kits (celle de leurs archives)"
+        type: string
+        required: true
+      essai:
+        description: "Essai : des BROUILLONS seulement"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publier-kits-linux
+  cancel-in-progress: false
+
+jobs:
+  publier:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RUN: ${{ inputs.run }}
+      VERSION: ${{ inputs.version }}
+      ESSAI: ${{ inputs.essai }}
+      SOURCE: Rihen-Universe/Nkentseu
+    steps:
+      - name: Ce dépôt (outils)
+        uses: actions/checkout@v4
+
+      - name: Le run doit être celui des kits Linux, fini, fabrication et ubuntu-24.04 verts
+        run: |
+          case "$RUN" in ''|*[!0-9]*) echo "::error::numéro de run invalide"; exit 1 ;; esac
+          case "$VERSION" in ''|*[!0-9.]*) echo "::error::version invalide"; exit 1 ;; esac
+          gh api "repos/$SOURCE/actions/runs/$RUN" -q '"\(.path) \(.status) \(.head_sha)"' | tee run.txt
+          grep -q '^.github/workflows/build-kits-linux.yml[@ ].*completed ' run.txt || { echo "::error::run refusé (autre flux, ou pas fini)"; exit 1; }
+          gh api "repos/$SOURCE/actions/runs/$RUN/jobs?per_page=100" -q '.jobs[] | "\(.conclusion)|\(.name)"' | tee jobs.txt
+          test "$(wc -l < jobs.txt)" = 3 || { echo "::error::3 jobs attendus"; exit 1; }
+          grep -q '^success|R3D et NKXR - fabrication' jobs.txt || { echo "::error::fabrication pas verte"; exit 1; }
+          grep -q '^success|L.apprenant depuis zero - ubuntu-24.04$' jobs.txt || { echo "::error::ubuntu-24.04 pas vert"; exit 1; }
+          grep -q -E '^(success|failure)\|L.apprenant depuis zero - ubuntu-22.04$' jobs.txt || { echo "::error::ubuntu-22.04 ni vert ni rouge (annulé ?)"; exit 1; }
+
+      - name: Artefacts de la fabrication et des essais
+        run: |
+          mkdir -p sources
+          gh api "repos/$SOURCE/actions/runs/$RUN/artifacts?per_page=100" \
+            -q '.artifacts[] | select(.name == "kits-r3d-nkxr-linux-x86_64" or (.name | startswith("journaux-apprenant-linux-x86_64-"))) | "\(.id) \(.name)"' > artefacts.txt
+          cat artefacts.txt
+          test "$(wc -l < artefacts.txt)" = 3
+          while read -r id nom; do
+            gh api "repos/$SOURCE/actions/artifacts/$id/zip" > "$nom.zip"
+            mkdir -p "sources/$nom" && unzip -q "$nom.zip" -d "sources/$nom"
+          done < artefacts.txt
+          find sources -type f -name '*.zip' -o -type f -name '*.json' -o -type f -name 'SHA256SUMS*' -o -type f -name 'resume-essais.md' | sort
+
+      - name: Contrôler, ranger, écrire les notes
+        run: |
+          python3 outils/publier_linux.py sources "$VERSION" publication | tee publier.log
+          for d in publication/*/; do echo "=== $d"; cat "$d/notes.md"; done
+
+      - name: Créer les publications
+        run: |
+          # D'abord TOUTES les étiquettes : si l'une existe, rien n'est créé (pas de publication à moitié).
+          for d in publication/*/; do
+            d=${d%/}; tag=$(basename "$d")
+            [ "$ESSAI" = false ] || tag="essai-$tag"
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then echo "::error::$tag existe déjà : rien n'est remplacé, rien n'est créé"; exit 1; fi
+          done
+          for d in publication/*/; do
+            d=${d%/}; tag=$(basename "$d"); option=""
+            [ "$ESSAI" = false ] || { tag="essai-$tag"; option="--draft"; }
+            titre=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1],encoding="utf-8")); print(m["nom"]+" "+m["version"]+" (Linux)")' "$d/manifeste.json")
+            # --latest=false : la publication « Latest » du dépôt reste le lot complet.
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$titre" --notes-file "$d/notes.md" --latest=false $option \
+              "$d"/*.zip "$d/manifeste.json" "$d/SHA256SUMS.txt"
+            echo "$tag créée"
+          done
+          { echo '```'; cat publier.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
